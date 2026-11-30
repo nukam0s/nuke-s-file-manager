@@ -1,7 +1,7 @@
 {
   "name": "nuke-file-manager",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "description": "A Total Commander style dual-pane file manager (Electron portable + React)",
   "license": "MIT",

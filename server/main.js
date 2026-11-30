@@ -131,7 +131,7 @@ async function handleApi(req, res, url) {
   try {
     if (req.method === 'GET' && route === '/api/health') return sendJson(res, 200, { ok: true })
     if (req.method === 'GET' && route === '/api/home') return sendJson(res, 200, svc.getHomeDir())
-    if (req.method === 'GET' && route === '/api/drives') return sendJson(res, 200, svc.getDrives())
+    if (req.method === 'GET' && route === '/api/drives') return sendJson(res, 200, await svc.getDrives())
     if (req.method === 'GET' && route === '/api/raw') return serveRaw(res, url)
 
     // Persistent UI settings (hotlist / extension associations). Stored as JSON files

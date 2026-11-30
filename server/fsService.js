@@ -1,7 +1,6 @@
 // Filesystem service for the portable Node backend.
 // Pure Node built-ins only, so the whole server can be embedded in a single SEA executable.
 import { promises as fs } from 'node:fs'
-import fsSync from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 
@@ -339,24 +338,82 @@ export function getHomeDir() {
   return os.homedir()
 }
 
-export function getDrives() {
-  const drives = []
-  if (process.platform === 'win32') {
-    for (let code = 65; code <= 90; code += 1) {
-      const letter = String.fromCharCode(code)
-      const root = `${letter}:\\`
-      try {
-        if (fsSync.existsSync(root)) {
-          drives.push({ path: root, label: `${letter}:`, kind: 'fixed', total: 0, free: 0 })
-        }
-      } catch {
-        // Ignore inaccessible drives.
-      }
+// --- drive enumeration -------------------------------------------------------
+// Probing a drive root is an I/O call that can block *inside the kernel*: an
+// optical drive with no media (a CD-ROM letter such as E:) or a stale mapped
+// share makes stat() hang and never return. The backend serves every route from
+// the single Node event loop, so a synchronous existsSync() over A:..Z: froze the
+// entire API (window painted but dead, process stuck in kernel) — the reported
+// "app is not running" symptom.
+//
+// Rules that keep the event loop alive:
+//   1. probe asynchronously (never existsSync on a hot path);
+//   2. one letter at a time, with a hard timeout;
+//   3. remember stalled letters forever so they are never probed again in this
+//      process (each retry would leak another blocked thread-pool thread).
+const DRIVE_PROBE_TIMEOUT_MS = 800
+const DRIVE_CACHE_TTL_MS = 15_000
+
+const stalledDriveLetters = new Set()
+let drivesCache = { at: 0, drives: null }
+let drivesInFlight = null
+
+/// Resolves to 'present', 'absent' or 'stalled'. Never rejects, never hangs the
+/// caller: the timer settles the promise even when the syscall does not.
+function probeDriveRoot(root) {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (outcome) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(outcome)
     }
-  } else {
-    drives.push({ path: '/', label: 'Root', kind: 'fixed', total: 0, free: 0 })
+    const timer = setTimeout(() => finish('stalled'), DRIVE_PROBE_TIMEOUT_MS)
+    fs.stat(root).then(
+      () => finish('present'),
+      () => finish('absent'),
+    )
+  })
+}
+
+async function enumerateWindowsDrives() {
+  const drives = []
+  for (let code = 65; code <= 90; code += 1) {
+    const letter = String.fromCharCode(code)
+    if (stalledDriveLetters.has(letter)) continue
+    const root = `${letter}:\\`
+    const outcome = await probeDriveRoot(root)
+    if (outcome === 'stalled') {
+      stalledDriveLetters.add(letter)
+      continue
+    }
+    if (outcome === 'present') {
+      drives.push({ path: root, label: `${letter}:`, kind: 'fixed', total: 0, free: 0 })
+    }
   }
   return drives
+}
+
+export async function getDrives() {
+  const now = Date.now()
+  if (drivesCache.drives && now - drivesCache.at < DRIVE_CACHE_TTL_MS) return drivesCache.drives
+  if (drivesInFlight) return drivesInFlight
+
+  drivesInFlight = (async () => {
+    const drives =
+      process.platform === 'win32'
+        ? await enumerateWindowsDrives()
+        : [{ path: '/', label: 'Root', kind: 'fixed', total: 0, free: 0 }]
+    drivesCache = { at: Date.now(), drives }
+    return drives
+  })()
+
+  try {
+    return await drivesInFlight
+  } finally {
+    drivesInFlight = null
+  }
 }
 
 function emptyResult(prefix) {
